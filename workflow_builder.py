@@ -13,10 +13,16 @@ Note: Tools that require CLI params will still show their UI when launched.
 import os
 import subprocess
 import sys
-import tkinter as tk
-from tkinter import ttk, messagebox
+
+from medialib.window import messagebox, new_window, tk, ttk
+
+HERE = os.path.dirname(os.path.abspath(__file__))
 
 TOOLS = [
+    ("Aurora", "aurora.py"),
+    ("Liquid Gradient", "liquid_gradient.py"),
+    ("Soft Particles", "soft_particles.py"),
+    ("Topographic Lines", "topo_lines.py"),
     ("Circle Pulse", "circle_pulse.py"),
     ("Spiral Black Hole", "spiral_black_hole.py"),
     ("Gradient Cycle", "gradient_cycle.py"),
@@ -31,7 +37,7 @@ TOOLS = [
 
 
 class Node:
-    def __init__(self, canvas: tk.Canvas, label: str, script: str, x=80, y=80):
+    def __init__(self, canvas, label: str, script: str, x=80, y=80):
         self.canvas = canvas
         self.label = label
         self.script = script
@@ -64,17 +70,15 @@ class Node:
 
 class App:
     def __init__(self):
-        self.root = tk.Tk()
-        self.root.title("Workflow Builder")
+        self.root = new_window("Workflow Builder")
         self.nodes = []
         self.lines = []
+        self.running = False
         self.build_ui()
 
     def build_ui(self):
         main = ttk.Frame(self.root, padding=8)
         main.grid(row=0, column=0, sticky="nsew")
-        self.root.rowconfigure(0, weight=1)
-        self.root.columnconfigure(0, weight=1)
 
         # Left panel: canvas
         self.canvas = tk.Canvas(main, width=640, height=480, bg="#0f121a")
@@ -156,21 +160,36 @@ class App:
         if not self.nodes:
             messagebox.showerror("No steps", "Add at least one node.")
             return
-        self.status.set("Running...")
-        self.root.update_idletasks()
-        for node in self.nodes:
-            script = node.script
+        if self.running:
+            return
+        self.running = True
+        self.run_next([node.script for node in self.nodes])
+
+    def run_next(self, scripts):
+        """Open the first tool, wait until its window is closed, then go on."""
+        if not scripts:
+            self.running = False
+            self.status.set("All steps done.")
+            return
+        script = os.path.join(HERE, scripts[0])
+        try:
             if not os.path.exists(script):
-                messagebox.showerror("Missing", f"{script} not found.")
-                self.status.set("Missing script.")
-                return
-            try:
-                subprocess.Popen([sys.executable, script])
-            except Exception as exc:  # noqa: BLE001
-                messagebox.showerror("Launch failed", str(exc))
-                self.status.set("Error.")
-                return
-        self.status.set("Launched all steps.")
+                raise FileNotFoundError(f"{scripts[0]} not found.")
+            proc = subprocess.Popen([sys.executable, script])
+        except OSError as exc:
+            self.running = False
+            self.status.set("Error.")
+            messagebox.showerror("Launch failed", str(exc))
+            return
+        self.status.set(f"Open: {scripts[0]}")
+
+        def wait():
+            if proc.poll() is None:
+                self.root.after(200, wait)
+            else:
+                self.run_next(scripts[1:])
+
+        wait()
 
 
 def main():

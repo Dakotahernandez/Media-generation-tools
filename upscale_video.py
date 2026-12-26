@@ -8,53 +8,30 @@ Prompts for:
 - Mode: target resolution or scale factor
 - Filter: bicubic (default) or lanczos
 
-Audio is copied. Video encoded with H.264 (libx264) CRF 18 preset slow by default.
+Audio is copied where the output format can hold it. Video encoded with H.264 (libx264) CRF 18 preset slow by default.
 Requires ffmpeg on PATH.
 """
 
 import os
-import subprocess
 import sys
 
-
-def ask(prompt: str, default: str | None = None) -> str:
-    raw = input(f"{prompt}{f' [{default}]' if default else ''}: ").strip()
-    return raw or (default or "")
+from medialib.ffmpeg import audio_args, make_parent, run_live, same_file, scale_filter, with_extension
+from medialib.prompts import ask
 
 
 def run(in_file, out_file, mode, factor, target_w, target_h, filt, crf, preset):
     if not in_file or not os.path.exists(in_file):
         raise FileNotFoundError("Input not found")
 
-    if "." not in out_file:
-        out_file += ".mp4"
-
-    if mode == "factor":
-        scale_expr = f"scale=iw*{factor}:ih*{factor}"
-    else:
-        scale_expr = f"scale={target_w}:{target_h}"
-
-    scale_filter = f"{scale_expr}:flags={filt}"
-    vf = scale_filter
-
-    cmd = [
-        "ffmpeg",
-        "-y",
-        "-i",
-        in_file,
-        "-vf",
-        vf,
-        "-c:v",
-        "libx264",
-        "-crf",
-        crf,
-        "-preset",
-        preset,
-        "-c:a",
-        "copy",
-        out_file,
-    ]
-    subprocess.run(cmd, check=True)
+    out_file = with_extension(out_file, ".mp4")
+    if same_file(in_file, out_file):
+        raise ValueError("Output must differ from input")
+    make_parent(out_file)
+    vf = scale_filter(mode, factor, target_w, target_h, filt)
+    cmd = ["ffmpeg", "-y", "-i", in_file, "-vf", vf]
+    cmd += ["-c:v", "libx264", "-crf", str(crf), "-preset", preset, "-pix_fmt", "yuv420p"]
+    run_live(cmd + audio_args(in_file, out_file) + [out_file])
+    return out_file
 
 
 def cli() -> None:
@@ -75,7 +52,7 @@ def cli() -> None:
     crf = ask("CRF (lower=better, 18 good)", "18")
     preset = ask("x264 preset", "slow")
     try:
-        run(inp, outp, mode, factor, target_w, target_h, filt, crf, preset)
+        outp = run(inp, outp, mode, factor, target_w, target_h, filt, crf, preset)
     except Exception as exc:
         print(f"Error: {exc}", file=sys.stderr)
         sys.exit(1)
@@ -83,11 +60,9 @@ def cli() -> None:
 
 
 def ui():
-    import tkinter as tk
-    from tkinter import filedialog, ttk, messagebox
+    from medialib.window import filedialog, new_window, run_with_status, tk, ttk
 
-    root = tk.Tk()
-    root.title("Upscale Video")
+    root = new_window("Upscale Video")
 
     in_var = tk.StringVar()
     out_var = tk.StringVar(value="upscaled.mp4")
@@ -121,28 +96,13 @@ def ui():
             h_entry.state(["!disabled"])
 
     def go():
-        try:
-            run(
-                in_var.get(),
-                out_var.get(),
-                mode_var.get(),
-                factor_var.get(),
-                w_var.get(),
-                h_var.get(),
-                filt_var.get(),
-                crf_var.get(),
-                preset_var.get(),
-            )
-            status.set("Done.")
-            messagebox.showinfo("Upscale Video", "Finished")
-        except Exception as exc:
-            status.set(f"Error: {exc}")
-            messagebox.showerror("Upscale Video", str(exc))
+        values = [
+            v.get() for v in (in_var, out_var, mode_var, factor_var, w_var, h_var, filt_var, crf_var, preset_var)
+        ]
+        run_with_status(root, "Upscale Video", button, status, lambda: run(*values))
 
     frm = ttk.Frame(root, padding=12)
     frm.grid(row=0, column=0, sticky="nsew")
-    root.columnconfigure(0, weight=1)
-    root.rowconfigure(0, weight=1)
 
     ttk.Label(frm, text="Input").grid(row=0, column=0, sticky="w")
     ttk.Entry(frm, textvariable=in_var, width=40).grid(row=0, column=1, sticky="ew")
@@ -174,17 +134,18 @@ def ui():
     ttk.Entry(frm, textvariable=crf_var, width=6).grid(row=6, column=1, sticky="w")
     ttk.Entry(frm, textvariable=preset_var, width=10).grid(row=6, column=1, sticky="e")
 
-    ttk.Button(frm, text="Upscale", command=go).grid(row=7, column=0, columnspan=3, pady=8)
+    button = ttk.Button(frm, text="Upscale", command=go)
+    button.grid(row=7, column=0, columnspan=3, pady=8)
     ttk.Label(frm, textvariable=status).grid(row=8, column=0, columnspan=3, sticky="w")
 
     for i in range(3):
         frm.columnconfigure(i, weight=1)
     toggle_mode()
-    root.mainloop()
+    return root
 
 
 if __name__ == "__main__":
     if "--cli" in sys.argv:
         cli()
     else:
-        ui()
+        ui().mainloop()

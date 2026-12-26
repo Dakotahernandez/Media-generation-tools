@@ -15,45 +15,37 @@ Outputs default to media/ and remain git-ignored.
 """
 
 import os
-import subprocess
 import sys
-import tkinter as tk
-from tkinter import ttk, filedialog, messagebox
+
+from medialib.ffmpeg import (
+    EVEN_CROP, audio_args, make_parent, output_path, overlay_filters, run_live, same_file, scale_filter,
+)
+from medialib.window import filedialog, messagebox, in_background, new_window, tk, ttk
 
 
 def build_filter(scale_mode, factor, targ_w, targ_h, use_ts, use_frame, watermark, denoise, sharpen):
     filters = []
-    if scale_mode == "factor":
-        filters.append(f"scale=iw*{factor}:ih*{factor}:flags=lanczos")
-    elif scale_mode == "target":
-        filters.append(f"scale={targ_w}:{targ_h}:flags=lanczos")
+    if scale_mode in ("factor", "target"):
+        filters.append(scale_filter(scale_mode, factor, targ_w, targ_h))
+    elif scale_mode == "none":
+        filters.append(EVEN_CROP)
+    else:
+        raise ValueError("Scale mode must be none, factor or target.")
     if denoise:
         filters.append("hqdn3d=2:1.5:2:1.5")
     if sharpen:
         filters.append("unsharp=5:5:0.7:5:5:0.0")
-    if use_ts:
-        filters.append(
-            "drawtext=fontfile=/Library/Fonts/Arial.ttf:text='%{pts\\:hms}':x=10:y=10:fontsize=32:fontcolor=white@0.9:box=1:boxcolor=0x00000055"
-        )
-    if use_frame:
-        filters.append(
-            "drawtext=fontfile=/Library/Fonts/Arial.ttf:text='frame %{frame_num}':x=10:y=50:fontsize=28:fontcolor=yellow@0.9:box=1:boxcolor=0x00000055"
-        )
-    if watermark:
-        filters.append(
-            f"drawtext=fontfile=/Library/Fonts/Arial.ttf:text='{watermark}':x=w-tw-20:y=h-th-20:fontsize=32:fontcolor=white@0.85:box=1:boxcolor=0x00000055"
-        )
-    return ",".join(filters) if filters else None
+    filters += overlay_filters(use_ts, use_frame, watermark)
+    return ",".join(filters)
 
 
 def run_pipeline(inp, outp, scale_mode, factor, targ_w, targ_h, use_ts, use_frame, watermark, denoise, sharpen, codec, audio_copy, make_hls):
     if not os.path.exists(inp):
         raise FileNotFoundError("Input not found")
-    if inp == outp:
+    outp = output_path(outp)
+    if same_file(inp, outp):
         raise ValueError("Output must differ from input")
-    if not outp.startswith("media/"):
-        outp = os.path.join("media", outp)
-    os.makedirs(os.path.dirname(outp), exist_ok=True)
+    make_parent(outp)
 
     vf = build_filter(scale_mode, factor, targ_w, targ_h, use_ts, use_frame, watermark, denoise, sharpen)
 
@@ -65,18 +57,13 @@ def run_pipeline(inp, outp, scale_mode, factor, targ_w, targ_h, use_ts, use_fram
     }
     vcodec = codec_map.get(codec, codec_map["libx264"])
 
-    cmd = ["ffmpeg", "-y", "-i", inp]
-    if vf:
-        cmd += ["-vf", vf]
+    cmd = ["ffmpeg", "-y", "-i", inp, "-vf", vf]
     cmd += vcodec
     cmd += ["-pix_fmt", "yuv420p"]
-    if audio_copy:
-        cmd += ["-c:a", "copy"]
-    else:
-        cmd += ["-an"]
+    cmd += audio_args(inp, outp) if audio_copy else ["-an"]
     cmd.append(outp)
 
-    subprocess.run(cmd, check=True)
+    run_live(cmd)
 
     if make_hls:
         base, _ = os.path.splitext(outp)
@@ -98,7 +85,7 @@ def run_pipeline(inp, outp, scale_mode, factor, targ_w, targ_h, use_ts, use_fram
             "vod",
             hls_out,
         ]
-        subprocess.run(hls_cmd, check=True)
+        run_live(hls_cmd)
     return outp
 
 
@@ -118,7 +105,7 @@ def cli():
         codec = input("Codec (libx264/libx265/h264_videotoolbox/hevc_videotoolbox) [libx264]: ").strip() or "libx264"
         audio_copy = (input("Copy audio? (Y/n): ").strip().lower() != "n")
         make_hls = (input("Also make HLS? (y/N): ").strip().lower() == "y")
-        run_pipeline(
+        outp = run_pipeline(
             inp,
             outp,
             mode,
@@ -134,7 +121,7 @@ def cli():
             audio_copy,
             make_hls,
         )
-        print("Done.")
+        print(f"Done. Wrote {outp}")
     except Exception as exc:
         print(f"Error: {exc}", file=sys.stderr)
         sys.exit(1)
@@ -142,8 +129,7 @@ def cli():
 
 class App:
     def __init__(self):
-        self.root = tk.Tk()
-        self.root.title("Pipeline Runner")
+        self.root = new_window("Pipeline Runner")
         self.build_ui()
 
     def choose_in(self):
@@ -157,32 +143,27 @@ class App:
             self.out_var.set(path)
 
     def go(self):
-        try:
-            out = run_pipeline(
-                self.in_var.get(),
-                self.out_var.get(),
-                self.scale_mode.get(),
-                self.factor_var.get(),
-                self.w_var.get(),
-                self.h_var.get(),
-                self.ts_var.get(),
-                self.frame_var.get(),
-                self.wm_var.get(),
-                self.denoise_var.get(),
-                self.sharp_var.get(),
-                self.codec_var.get(),
-                self.audio_var.get(),
-                self.hls_var.get(),
+        values = [
+            v.get()
+            for v in (
+                self.in_var, self.out_var, self.scale_mode, self.factor_var, self.w_var, self.h_var,
+                self.ts_var, self.frame_var, self.wm_var, self.denoise_var, self.sharp_var,
+                self.codec_var, self.audio_var, self.hls_var,
             )
+        ]
+        self.button.state(["disabled"])
+        in_background(self.root, lambda: run_pipeline(*values), self.finished)
+
+    def finished(self, out, error):
+        self.button.state(["!disabled"])
+        if error is None:
             messagebox.showinfo("Pipeline Runner", f"Finished:\n{out}")
-        except Exception as exc:
-            messagebox.showerror("Error", str(exc))
+        else:
+            messagebox.showerror("Error", str(error))
 
     def build_ui(self):
         frm = ttk.Frame(self.root, padding=12)
         frm.grid(row=0, column=0, sticky="nsew")
-        self.root.columnconfigure(0, weight=1)
-        self.root.rowconfigure(0, weight=1)
 
         self.in_var = tk.StringVar()
         self.out_var = tk.StringVar(value="media/output.mp4")
@@ -233,7 +214,8 @@ class App:
         ttk.Checkbutton(frm, text="Copy audio", variable=self.audio_var).grid(row=8, column=0, sticky="w")
         ttk.Checkbutton(frm, text="Also make HLS", variable=self.hls_var).grid(row=8, column=1, sticky="w")
 
-        ttk.Button(frm, text="Run", command=self.go).grid(row=9, column=0, columnspan=3, pady=10, sticky="ew")
+        self.button = ttk.Button(frm, text="Run", command=self.go)
+        self.button.grid(row=9, column=0, columnspan=3, pady=10, sticky="ew")
 
         for c in range(3):
             frm.columnconfigure(c, weight=1)

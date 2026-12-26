@@ -7,11 +7,16 @@ Opens each tool in its own process using the current Python interpreter.
 import os
 import subprocess
 import sys
-import tkinter as tk
-from tkinter import ttk, messagebox
 
+from medialib.window import messagebox, new_window, ttk
+
+HERE = os.path.dirname(os.path.abspath(__file__))
 
 TOOLS = [
+    ("Aurora", "aurora.py"),
+    ("Liquid Gradient", "liquid_gradient.py"),
+    ("Soft Particles", "soft_particles.py"),
+    ("Topographic Lines", "topo_lines.py"),
     ("Circle Pulse", "circle_pulse.py"),
     ("Spiral Black Hole", "spiral_black_hole.py"),
     ("Gradient Cycle", "gradient_cycle.py"),
@@ -27,6 +32,7 @@ TOOLS = [
 
 
 def launch(script: str):
+    script = os.path.join(HERE, script)
     if not os.path.exists(script):
         messagebox.showerror("Not found", f"{script} missing.")
         return
@@ -36,13 +42,10 @@ def launch(script: str):
         messagebox.showerror("Launch failed", str(exc))
 
 
-def main():
-    root = tk.Tk()
-    root.title("Media Suite")
+def build():
+    root = new_window("Media Suite")
     frm = ttk.Frame(root, padding=12)
     frm.grid(row=0, column=0, sticky="nsew")
-    root.columnconfigure(0, weight=1)
-    root.rowconfigure(0, weight=1)
 
     ttk.Label(frm, text="Generators & Tools").grid(row=0, column=0, sticky="w")
     for idx, (label, script) in enumerate(TOOLS, start=1):
@@ -50,8 +53,8 @@ def main():
 
     ttk.Button(frm, text="Quit", command=root.destroy).grid(row=len(TOOLS) + 1, column=0, pady=8, sticky="e")
     frm.columnconfigure(0, weight=1)
-    root.mainloop()
+    return root
 
 
 if __name__ == "__main__":
-    main()
+    build().mainloop()

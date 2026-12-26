@@ -7,66 +7,30 @@ Batch runner with overlays and live progress.
 - Outputs to media/<name>_proc.mp4 (or user choice).
 """
 
-import math
 import os
 import queue
 import subprocess
 import sys
+import tempfile
 import threading
 import time
-import tkinter as tk
-from tkinter import filedialog, ttk, messagebox
 
-
-def ffprobe_info(path: str):
-    """Return (duration_sec, fps_guess) using ffprobe."""
-    try:
-        # duration
-        out = subprocess.check_output(
-            ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "default=nk=1:nw=1", path],
-            text=True,
-        )
-        duration = float(out.strip())
-    except Exception:
-        duration = 0.0
-    try:
-        out = subprocess.check_output(
-            [
-                "ffprobe",
-                "-v",
-                "error",
-                "-select_streams",
-                "v:0",
-                "-show_entries",
-                "stream=r_frame_rate",
-                "-of",
-                "default=nk=1:nw=1",
-                path,
-            ],
-            text=True,
-        )
-        num, den = out.strip().split("/")
-        fps = float(num) / float(den)
-    except Exception:
-        fps = 30.0
-    return duration, fps
+from medialib.ffmpeg import EVEN_CROP, FFmpegError, audio_args, first_errors, make_parent, overlay_filters, probe
+from medialib.window import filedialog, messagebox, new_window, tk, ttk
 
 
 def build_overlay_filter(use_timestamp: bool, use_frame: bool, watermark: str):
-    filters = []
-    if use_timestamp:
-        filters.append(
-            "drawtext=fontfile=/Library/Fonts/Arial.ttf:text='%{pts\\:hms}':x=10:y=10:fontsize=32:fontcolor=white@0.9:box=1:boxcolor=0x00000055"
-        )
-    if use_frame:
-        filters.append(
-            "drawtext=fontfile=/Library/Fonts/Arial.ttf:text='frame %{frame_num}':x=10:y=50:fontsize=28:fontcolor=yellow@0.9:box=1:boxcolor=0x00000055"
-        )
-    if watermark:
-        filters.append(
-            f"drawtext=fontfile=/Library/Fonts/Arial.ttf:text='{watermark}':x=w-tw-20:y=h-th-20:fontsize=32:fontcolor=white@0.85:box=1:boxcolor=0x00000055"
-        )
-    return ",".join(filters) if filters else None
+    return ",".join([EVEN_CROP, *overlay_filters(use_timestamp, use_frame, watermark)])
+
+
+def free_name(path: str, taken) -> str:
+    """Add a number when another job already writes `path` (same name, other folder)."""
+    base, ext = os.path.splitext(path)
+    number = 2
+    while path in taken:
+        path = f"{base}_{number}{ext}"
+        number += 1
+    return path
 
 
 class JobRunner(threading.Thread):
@@ -77,47 +41,48 @@ class JobRunner(threading.Thread):
 
     def run(self):
         for path, out_path, filt in self.jobs:
-            duration, fps_guess = ffprobe_info(path)
-            total_frames_est = int(duration * fps_guess) if duration > 0 else None
-            cmd = ["ffmpeg", "-y", "-i", path]
-            if filt:
-                cmd += ["-vf", filt]
-            cmd += ["-c:v", "libx264", "-crf", "18", "-preset", "slow", "-c:a", "copy", "-progress", "pipe:1", "-nostats", out_path]
             start = time.time()
-            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, universal_newlines=True)
-            last_frame = 0
-            while True:
-                line = proc.stdout.readline()
-                if not line:
-                    if proc.poll() is not None:
-                        break
-                    continue
-                if line.startswith("frame="):
-                    try:
-                        last_frame = int(line.split("=")[1].strip())
-                    except Exception:
-                        pass
-                if line.startswith("out_time_ms=") and total_frames_est:
-                    try:
-                        out_ms = int(line.split("=")[1].strip())
-                        cur_time = out_ms / 1000000.0
-                        done_ratio = min(1.0, cur_time / duration) if duration else 0
-                        elapsed = time.time() - start
-                        fps_now = last_frame / elapsed if elapsed > 0 else 0
-                        eta = (elapsed / done_ratio - elapsed) if done_ratio > 0 else 0
-                        self.q.put(("progress", path, done_ratio, fps_now, eta))
-                    except Exception:
-                        pass
-            proc.wait()
-            elapsed = time.time() - start
-            self.q.put(("done", path, proc.returncode, elapsed))
+            try:
+                error = self.process(path, out_path, filt)
+            except (FFmpegError, OSError) as exc:  # an unreadable file must not stop the rest
+                error = str(exc)
+            self.q.put(("done", path, error, time.time() - start))
         self.q.put(("all_done",))
+
+    def process(self, path, out_path, filt):
+        """Run one job. Returns None, or what went wrong."""
+        duration = probe(path)["duration"]
+        make_parent(out_path)
+        cmd = ["ffmpeg", "-y", "-nostdin", "-loglevel", "error", "-i", path, "-vf", filt]
+        cmd += ["-c:v", "libx264", "-crf", "18", "-preset", "slow", "-pix_fmt", "yuv420p"]
+        cmd += audio_args(path, out_path) + ["-progress", "pipe:1", "-nostats", out_path]
+        start = time.time()
+        last_frame = 0
+        # Errors go to a file: nobody reads them until the end, and a full pipe
+        # would stop ffmpeg halfway.
+        with tempfile.TemporaryFile() as errors:
+            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=errors, text=True)
+            for line in proc.stdout:
+                name, _, value = line.strip().partition("=")
+                if name == "frame" and value.isdigit():
+                    last_frame = int(value)
+                elif name == "out_time_us" and value.isdigit() and duration > 0:
+                    done_ratio = min(1.0, int(value) / 1_000_000 / duration)
+                    elapsed = time.time() - start
+                    fps_now = last_frame / elapsed if elapsed > 0 else 0
+                    eta = (elapsed / done_ratio - elapsed) if done_ratio > 0 else 0
+                    self.q.put(("progress", path, done_ratio, fps_now, eta))
+            if proc.wait() == 0:
+                return None
+            errors.seek(0)
+            return first_errors(errors.read(65536))
 
 
 class App:
     def __init__(self):
-        self.root = tk.Tk()
-        self.root.title("Batch Runner")
+        self.root = new_window("Batch Runner")
+        self.running = False
+        self.failed = []
         self.jobs = []
         self.q = queue.Queue()
         self.build_ui()
@@ -126,11 +91,13 @@ class App:
         paths = filedialog.askopenfilenames(initialdir="media", filetypes=[("Videos", "*.mp4 *.mov *.mkv *.webm")])
         for p in paths:
             out_name = os.path.splitext(os.path.basename(p))[0] + "_proc.mp4"
-            out_path = os.path.join("media", out_name)
+            out_path = free_name(os.path.join("media", out_name), {job[1] for job in self.jobs})
             self.listbox.insert(tk.END, f"{p} -> {out_path}")
             self.jobs.append((p, out_path, None))
 
     def start(self):
+        if self.running:
+            return
         if not self.jobs:
             messagebox.showerror("No jobs", "Add at least one video.")
             return
@@ -142,6 +109,7 @@ class App:
         jobs = [(p, outp, filt) for (p, outp, _) in self.jobs]
         self.progress["value"] = 0
         self.status.set("Running...")
+        self.running, self.failed = True, []
         runner = JobRunner(jobs, self.q)
         runner.start()
         self.root.after(200, self.poll_queue)
@@ -157,10 +125,15 @@ class App:
                     self.eta_var.set(f"ETA: {eta:0.1f}s")
                     self.status.set(f"Processing: {os.path.basename(path)}")
                 elif item[0] == "done":
-                    _, path, code, elapsed = item
-                    self.status.set(f"Finished {os.path.basename(path)} (code {code}) in {elapsed:0.1f}s")
+                    _, path, error, elapsed = item
+                    if error:
+                        self.failed.append(f"{os.path.basename(path)}: {error}")
+                    self.status.set(f"Finished {os.path.basename(path)} in {elapsed:0.1f}s")
                 elif item[0] == "all_done":
-                    self.status.set("All jobs done.")
+                    self.running = False
+                    self.status.set(f"All jobs done, {len(self.failed)} failed.")
+                    if self.failed:
+                        messagebox.showerror("Batch Runner", "\n\n".join(self.failed))
                     return
         except queue.Empty:
             pass
@@ -169,8 +142,6 @@ class App:
     def build_ui(self):
         frm = ttk.Frame(self.root, padding=12)
         frm.grid(row=0, column=0, sticky="nsew")
-        self.root.columnconfigure(0, weight=1)
-        self.root.rowconfigure(0, weight=1)
 
         ttk.Button(frm, text="Add videos", command=self.add_files).grid(row=0, column=0, sticky="w")
         ttk.Button(frm, text="Start", command=self.start).grid(row=0, column=1, sticky="e")

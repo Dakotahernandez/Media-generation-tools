@@ -4,217 +4,93 @@ Space starfield generator.
 
 Features:
 - 2D starfield with depth: stars have different speeds and brightness.
-- When a star exits the left edge, it respawns on the right with new depth/brightness/color.
-- Optional subtle hue shift for a galactic vibe.
+- When a star exits the left edge, it comes back on the right.
+- Colors from a narrow range of hues, or from a palette.
 - Frame duplication option to reduce CPU load.
 
-Prompts for: filename, duration, resolution (max 3840x2160), FPS, number of stars, duplication factor.
-
+Opens a window, or asks questions with --cli.
 Requires: Python 3, numpy, ffmpeg on PATH.
 """
 
-import math
-import subprocess
-import sys
-import threading
-import tkinter as tk
-from tkinter import ttk, messagebox, filedialog
-
 import numpy as np
 
+from medialib import color, window
+from medialib.clip import Clip
+from medialib.prompts import ask_int
+from medialib.render import run_script
 
-def ask_int(prompt: str, default: int, min_val: int | None = None) -> int:
-    raw = input(prompt).strip()
-    val = default if raw == "" else int(raw)
-    if min_val is not None and val < min_val:
-        raise ValueError(f"{prompt.strip()} must be >= {min_val}")
-    return val
-
-
-def ask_float(prompt: str, default: float, min_val: float | None = None) -> float:
-    raw = input(prompt).strip()
-    val = default if raw == "" else float(raw)
-    if min_val is not None and val < min_val:
-        raise ValueError(f"{prompt.strip()} must be >= {min_val}")
-    return val
+SUMMARY = "Stars drifting left, near ones faster and brighter"
+OPTIONS = {
+    "stars": (int, 500, "number of stars"),
+    "speed": (float, 1.0, "speed, 1 is normal"),
+}
 
 
-def hsv_to_rgb(h: np.ndarray, s: np.ndarray, v: np.ndarray) -> np.ndarray:
-    i = np.floor(h * 6).astype(np.int32)
-    f = h * 6 - i
-    p = v * (1 - s)
-    q = v * (1 - f * s)
-    t = v * (1 - (1 - f) * s)
-    r = np.choose(i % 6, [v, q, p, p, t, v])
-    g = np.choose(i % 6, [t, v, v, q, p, p])
-    b = np.choose(i % 6, [p, p, t, v, v, q])
-    return np.stack([r, g, b], axis=-1)
+def frames(clip: Clip, stars: int = 500, speed: float = 1.0):
+    if stars < 1:
+        raise ValueError("There must be at least one star.")
+    rng = clip.rng()
+    # Drawn for 1080 lines, so a small preview looks like the full size.
+    scale = min(clip.width, clip.height) / 1080
+    depth = rng.uniform(0.2, 1.0, size=stars)
+    pace = (60.0 + 340.0 * depth) * speed * scale  # px per second
+    y = rng.uniform(0, clip.height, size=stars)
+    start = rng.random(size=stars)
+    size = rng.uniform(1.0, 2.6, size=stars) * (0.55 + 0.45 * depth) * scale
+    hue = rng.random(size=stars) * (0.35 if clip.palette is None else 1.0)
+    sat = rng.uniform(0.0, 0.25, size=stars) if clip.palette is None else np.ones(stars)
+    rgb = color.shade(clip.wheel(), hue, sat, 0.4 + 0.6 * depth) * 255.0
+
+    # Each star runs along a track at least as long as the frame is wide, then
+    # starts over. In a loop the track is as long as the star travels in a whole
+    # number of runs, so its speed stays as drawn.
+    margin = 4.0 + 4.0 * scale
+    width = clip.width + 2 * margin
+    track = np.full(stars, width)
+    if clip.loop:
+        travel = pace * clip.seconds
+        track = travel / np.maximum(1, np.floor(travel / width))
+    # A slow star's track is shorter than the frame: it fades out and in again.
+    short = track < width
+    left = np.where(short, rng.uniform(-margin, clip.width, size=stars), -margin)
+
+    for p in clip.positions():
+        run = (start - p * clip.seconds * pace / track) % 1.0
+        x = left + run * track
+        x = np.where(short, (x + margin) % width - margin, x)
+        glow = np.where(short, np.clip(np.minimum(run, 1.0 - run) * 6.0, 0.0, 1.0), 1.0)
+        frame = np.zeros((clip.height, clip.width, 3), dtype=np.uint8)
+        for i in np.flatnonzero((x < clip.width + margin) & (glow > 0)):
+            splat(frame, x[i], y[i], size[i], rgb[i] * glow[i])
+        yield frame
 
 
-def run(filename, minutes, seconds, width, height, fps, dup, n_stars):
-    if width > 3840 or height > 2160:
-        raise ValueError("Max resolution is 3840x2160.")
-    total_seconds = minutes * 60 + seconds
-    if total_seconds <= 0:
-        raise ValueError("Length must be greater than zero.")
-    target_frames = int(math.ceil(total_seconds * fps))
-    if "." not in filename:
-        filename += ".mp4"
-    filename = f"media/{filename}" if not filename.startswith("media/") else filename
-
-    cmd = [
-        "ffmpeg",
-        "-y",
-        "-f",
-        "rawvideo",
-        "-pix_fmt",
-        "rgb24",
-        "-s",
-        f"{width}x{height}",
-        "-r",
-        str(fps),
-        "-i",
-        "-",
-        "-c:v",
-        "libx264",
-        "-pix_fmt",
-        "yuv420p",
-        "-crf",
-        "18",
-        filename,
-    ]
-
-    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE)
-    rng = np.random.default_rng()
-    x = rng.uniform(0, width, size=n_stars).astype(np.float32)
-    y = rng.uniform(0, height, size=n_stars).astype(np.float32)
-    depth = rng.uniform(0.2, 1.0, size=n_stars).astype(np.float32)
-    speed = (60.0 + 340.0 * depth).astype(np.float32)
-    hue = rng.random(size=n_stars).astype(np.float32) * 0.15
-    sat = rng.uniform(0.0, 0.25, size=n_stars).astype(np.float32)
-    val = (0.4 + 0.6 * depth).astype(np.float32)
-    size = rng.integers(1, 3, size=n_stars, dtype=np.int32)
-
-    try:
-        frames_written = 0
-        while frames_written < target_frames:
-            x -= speed / fps
-            wrap = x < -3
-            if np.any(wrap):
-                count = int(np.count_nonzero(wrap))
-                x[wrap] = width + rng.uniform(0, 5, size=count)
-                y[wrap] = rng.uniform(0, height, size=count)
-                depth[wrap] = rng.uniform(0.2, 1.0, size=count)
-                speed[wrap] = 60.0 + 340.0 * depth[wrap]
-                hue[wrap] = rng.random(size=count) * 0.15 + rng.random() * 0.2
-                sat[wrap] = rng.uniform(0.0, 0.25, size=count)
-                val[wrap] = 0.4 + 0.6 * depth[wrap]
-                size[wrap] = rng.integers(1, 3, size=count)
-
-            frame = np.zeros((height, width, 3), dtype=np.uint8)
-            cols = x.astype(np.int32)
-            rows = y.astype(np.int32)
-            mask = (cols >= 0) & (cols < width) & (rows >= 0) & (rows < height)
-            cols = cols[mask]
-            rows = rows[mask]
-            if cols.size:
-                rgb = hsv_to_rgb(hue[mask], sat[mask], val[mask]) * 255.0
-                rgb = np.clip(rgb, 0, 255).astype(np.uint8)
-                sizes = size[mask]
-                for i in range(cols.size):
-                    s = sizes[i]
-                    r0 = max(0, rows[i] - s)
-                    r1 = min(height, rows[i] + s + 1)
-                    c0 = max(0, cols[i] - s)
-                    c1 = min(width, cols[i] + s + 1)
-                    frame[r0:r1, c0:c1] = rgb[i]
-
-            repeat = min(dup, target_frames - frames_written)
-            for _ in range(repeat):
-                proc.stdin.write(frame.tobytes())
-            frames_written += repeat
-    finally:
-        if proc.stdin:
-            proc.stdin.close()
-        proc.wait()
-    if proc.returncode != 0:
-        raise RuntimeError(f"ffmpeg exited with status {proc.returncode}")
+def splat(frame, x, y, radius, rgb):
+    """A small round dot at a sub-pixel position, so slow stars don't jerk."""
+    reach = int(radius + 2)
+    r0, r1 = max(0, int(y) - reach), min(frame.shape[0], int(y) + reach + 1)
+    c0, c1 = max(0, int(x) - reach), min(frame.shape[1], int(x) + reach + 1)
+    if r0 >= r1 or c0 >= c1:
+        return
+    dy = np.arange(r0, r1)[:, None] - y
+    dx = np.arange(c0, c1)[None, :] - x
+    cover = np.clip(radius + 0.5 - np.sqrt(dx * dx + dy * dy), 0.0, 1.0)
+    spot = frame[r0:r1, c0:c1]
+    np.maximum(spot, (cover[..., None] * rgb).astype(np.uint8), out=spot)
 
 
-def cli():
-    try:
-        filename = input("Output filename [starfield.mp4]: ").strip() or "starfield.mp4"
-        minutes = ask_float("Length minutes [0]: ", 0.0, 0.0)
-        seconds = ask_float("Length seconds [10]: ", 10.0, 0.0)
-        width = ask_int("Width [1920]: ", 1920, 1)
-        height = ask_int("Height [1080]: ", 1080, 1)
-        fps = ask_int("FPS [30]: ", 30, 1)
-        dup = ask_int("Frame duplicate factor [1]: ", 1, 1)
-        n_stars = ask_int("Number of stars [500]: ", 500, 1)
-        run(filename, minutes, seconds, width, height, fps, dup, n_stars)
-        print("Done.")
-    except Exception as exc:
-        print(f"Error: {exc}", file=sys.stderr)
-        sys.exit(1)
+def run(filename, minutes, seconds, width, height, fps, dup, n_stars, **extra):
+    return run_script("starfield", frames, filename, minutes, seconds, width, height, fps, dup,
+                      stars=n_stars, **extra)
+
+
+def questions():
+    return window.common_questions("starfield") + [ask_int("Number of stars [500]: ", 500, 1)]
 
 
 def ui():
-    root = tk.Tk()
-    root.title("Starfield")
-    filename = tk.StringVar(value="media/starfield.mp4")
-    minutes = tk.StringVar(value="0")
-    seconds = tk.StringVar(value="10")
-    width = tk.StringVar(value="1920")
-    height = tk.StringVar(value="1080")
-    fps = tk.StringVar(value="30")
-    dup = tk.StringVar(value="1")
-    nstars = tk.StringVar(value="500")
-    status = tk.StringVar(value="Idle")
-
-    def go():
-        try:
-            run(
-                filename.get(),
-                float(minutes.get() or 0),
-                float(seconds.get() or 0),
-                int(width.get()),
-                int(height.get()),
-                int(fps.get()),
-                int(dup.get()),
-                int(nstars.get()),
-            )
-            status.set("Done.")
-            messagebox.showinfo("Starfield", "Finished")
-        except Exception as exc:
-            status.set(f"Error: {exc}")
-            messagebox.showerror("Starfield", str(exc))
-
-    frm = ttk.Frame(root, padding=12)
-    frm.grid(row=0, column=0, sticky="nsew")
-    root.columnconfigure(0, weight=1)
-    root.rowconfigure(0, weight=1)
-
-    def row(label, var, r, w=14):
-        ttk.Label(frm, text=label).grid(row=r, column=0, sticky="w")
-        ttk.Entry(frm, textvariable=var, width=w).grid(row=r, column=1, sticky="w")
-
-    row("Output filename", filename, 0, 26)
-    row("Minutes", minutes, 1)
-    row("Seconds", seconds, 2)
-    row("Width", width, 3)
-    row("Height", height, 4)
-    row("FPS", fps, 5)
-    row("Dup factor", dup, 6)
-    row("# Stars", nstars, 7)
-
-    ttk.Button(frm, text="Generate", command=go).grid(row=8, column=0, columnspan=2, pady=8)
-    ttk.Label(frm, textvariable=status).grid(row=9, column=0, columnspan=2, sticky="w")
-    frm.columnconfigure(1, weight=1)
-    root.mainloop()
+    return window.generator_window("Starfield", window.common_fields("starfield") + [("# Stars", 500, int)], run)
 
 
 if __name__ == "__main__":
-    if "--cli" in sys.argv:
-        cli()
-    else:
-        ui()
+    window.main(run, questions, ui)
