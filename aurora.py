@@ -90,9 +90,7 @@ def add_stars(sky, rng, count):
     rows = (rng.random(count) ** 1.3 * height).astype(int)
     cols = rng.integers(0, width, size=count)
     for r, c, power in zip(rows, cols, rng.uniform(0.05, 0.5, size=count) ** 1.5):
-        sky[r, c] += power
-        sky[r, (c + 1) % width] += power * 0.3
-        sky[(r + 1) % height, c] += power * 0.3
+        sky[r, c] += power * 1.6
 
 
 def run(filename, minutes, seconds, width, height, fps, dup, **extra):

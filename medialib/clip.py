@@ -44,7 +44,10 @@ class Clip:
     @classmethod
     def make(cls, width, height, seconds, fps=30, seed=None, palette=None, loop=False, hold=1) -> "Clip":
         width, height = even_size(int(width), int(height))
-        fps = Fraction(str(fps))
+        try:
+            fps = Fraction(str(fps))
+        except (ValueError, ZeroDivisionError):
+            raise ValueError(f"FPS '{fps}' should be a number such as 30, 23.976 or 30000/1001.") from None
         if fps <= 0:
             raise ValueError("FPS must be positive.")
         if hold < 1:

@@ -103,6 +103,7 @@ def test_ball_that_does_not_fit():
     ({"seconds": 0}, "Length"),
     ({"seconds": float("nan")}, "Length"),
     ({"fps": 0}, "FPS"),
+    ({"fps": "1/0"}, "FPS"),
     ({"palette": "nope"}, "Unknown palette"),
     ({"hold": 0}, "duplicate"),
 ])
