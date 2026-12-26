@@ -12,28 +12,31 @@ Keeps alpha for PNG/WebP. Requires ffmpeg on PATH.
 """
 
 import os
-import subprocess
 import sys
 
+from medialib.ffmpeg import make_parent, run_live, same_file, scale_filter, with_extension
+from medialib.prompts import ask
 
-def ask(prompt: str, default: str | None = None) -> str:
-    raw = input(f"{prompt}{f' [{default}]' if default else ''}: ").strip()
-    return raw or (default or "")
+# Other formats are left to ffmpeg, which picks the codec from the extension.
+CODECS = {".png": "png", ".webp": "libwebp", ".jpg": "mjpeg", ".jpeg": "mjpeg"}
 
 
 def run(inp, outp, mode, factor, target_w, target_h, filt):
     if not inp or not os.path.exists(inp):
         raise FileNotFoundError("Input not found")
-    if "." not in outp:
-        outp += ".png"
-    if mode == "factor":
-        scale_expr = f"scale=iw*{factor}:ih*{factor}"
-    else:
-        scale_expr = f"scale={target_w}:{target_h}"
-    vf = f"{scale_expr}:flags={filt}"
-    codec = "png" if outp.lower().endswith(".png") else "libwebp" if outp.lower().endswith(".webp") else "mjpeg"
-    cmd = ["ffmpeg", "-y", "-i", inp, "-vf", vf, "-c:v", codec, outp]
-    subprocess.run(cmd, check=True)
+    outp = with_extension(outp, ".png")
+    if same_file(inp, outp):
+        raise ValueError("Output must differ from input")
+    make_parent(outp)
+    vf = scale_filter(mode, factor, target_w, target_h, filt, even=False)
+    codec = CODECS.get(os.path.splitext(outp)[1].lower())
+    cmd = ["ffmpeg", "-y", "-i", inp, "-vf", vf, *(["-c:v", codec] if codec else [])]
+    if codec == "mjpeg":
+        cmd += ["-q:v", "2"]
+    if codec in ("png", "mjpeg"):
+        cmd += ["-update", "1"]  # the name is one file, even with a % in it
+    run_live(cmd + ["-frames:v", "1", outp])
+    return outp
 
 
 def cli():
@@ -52,7 +55,7 @@ def cli():
         factor = None
     filt = ask("Filter flags (bicubic|lanczos)", "lanczos")
     try:
-        run(inp, outp, mode, factor, target_w, target_h, filt)
+        outp = run(inp, outp, mode, factor, target_w, target_h, filt)
     except Exception as exc:
         print(f"Error: {exc}", file=sys.stderr)
         sys.exit(1)
@@ -60,11 +63,9 @@ def cli():
 
 
 def ui():
-    import tkinter as tk
-    from tkinter import filedialog, ttk, messagebox
+    from medialib.window import filedialog, new_window, run_with_status, tk, ttk
 
-    root = tk.Tk()
-    root.title("Upscale Image")
+    root = new_window("Upscale Image")
 
     in_var = tk.StringVar()
     out_var = tk.StringVar(value="upscaled.png")
@@ -96,26 +97,11 @@ def ui():
             h_entry.state(["!disabled"])
 
     def go():
-        try:
-            run(
-                in_var.get(),
-                out_var.get(),
-                mode_var.get(),
-                factor_var.get(),
-                w_var.get(),
-                h_var.get(),
-                filt_var.get(),
-            )
-            status.set("Done.")
-            messagebox.showinfo("Upscale Image", "Finished")
-        except Exception as exc:
-            status.set(f"Error: {exc}")
-            messagebox.showerror("Upscale Image", str(exc))
+        values = [v.get() for v in (in_var, out_var, mode_var, factor_var, w_var, h_var, filt_var)]
+        run_with_status(root, "Upscale Image", button, status, lambda: run(*values))
 
     frm = ttk.Frame(root, padding=12)
     frm.grid(row=0, column=0, sticky="nsew")
-    root.columnconfigure(0, weight=1)
-    root.rowconfigure(0, weight=1)
 
     ttk.Label(frm, text="Input").grid(row=0, column=0, sticky="w")
     ttk.Entry(frm, textvariable=in_var, width=40).grid(row=0, column=1, sticky="ew")
@@ -143,17 +129,18 @@ def ui():
     ttk.Label(frm, text="Filter").grid(row=5, column=0, sticky="w")
     ttk.Entry(frm, textvariable=filt_var, width=12).grid(row=5, column=1, sticky="w")
 
-    ttk.Button(frm, text="Upscale", command=go).grid(row=6, column=0, columnspan=3, pady=8)
+    button = ttk.Button(frm, text="Upscale", command=go)
+    button.grid(row=6, column=0, columnspan=3, pady=8)
     ttk.Label(frm, textvariable=status).grid(row=7, column=0, columnspan=3, sticky="w")
 
     for i in range(3):
         frm.columnconfigure(i, weight=1)
     toggle_mode()
-    root.mainloop()
+    return root
 
 
 if __name__ == "__main__":
     if "--cli" in sys.argv:
         cli()
     else:
-        ui()
+        ui().mainloop()

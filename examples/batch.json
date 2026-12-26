@@ -1,0 +1,10 @@
+{
+  "output_dir": "media/loops",
+  "defaults": { "seconds": 15, "fps": 30, "loop": true, "size": ["youtube", "shorts"] },
+  "clips": [
+    { "generator": "aurora", "seed": [1, 2] },
+    { "generator": "liquid-gradient", "palette": ["ocean", "sunset"], "seed": 3 },
+    { "generator": "topo-lines", "palette": "forest", "seed": 4, "levels": 18 },
+    { "generator": "starfield", "seed": 5, "size": "4k", "stars": 900, "output": "stars_4k.mp4" }
+  ]
+}

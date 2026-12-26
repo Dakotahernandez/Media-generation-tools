@@ -5,214 +5,87 @@ Bouncing ball generator.
 Features:
 - Single ball with random initial color that changes on each bounce.
 - Simple physics with elastic wall bounces.
-- Prompts for duration, resolution (max 3840x2160), FPS, ball radius, speed, and frame-duplication factor to reduce CPU.
+- Asks for duration, resolution, FPS, ball radius, speed, and frame-duplication factor to reduce CPU.
 - Streams raw frames to ffmpeg (H.264 MP4).
+
+Opens a window, or asks questions with --cli.
 """
 
 import math
-import subprocess
-import sys
-import threading
-import tkinter as tk
-from tkinter import ttk, messagebox
-from typing import Tuple
 
 import numpy as np
 
+from medialib import color, window
+from medialib.clip import Clip
+from medialib.prompts import ask_float, ask_int
+from medialib.render import run_script
 
-def ask_int(prompt: str, default: int, min_val: int | None = None) -> int:
-    raw = input(prompt).strip()
-    val = default if raw == "" else int(raw)
-    if min_val is not None and val < min_val:
-        raise ValueError(f"{prompt.strip()} must be >= {min_val}")
-    return val
-
-
-def ask_float(prompt: str, default: float, min_val: float | None = None) -> float:
-    raw = input(prompt).strip()
-    val = default if raw == "" else float(raw)
-    if min_val is not None and val < min_val:
-        raise ValueError(f"{prompt.strip()} must be >= {min_val}")
-    return val
+SUMMARY = "One ball that changes color at every bounce"
+OPTIONS = {
+    "radius": (int, 40, "ball radius in px"),
+    "speed": (float, 450.0, "speed in px per second"),
+}
 
 
-def random_color(rng: np.random.Generator) -> np.ndarray:
-    return rng.integers(60, 256, size=3, dtype=np.uint8)
+def random_color(rng: np.random.Generator, clip: Clip) -> np.ndarray:
+    if clip.palette is None:
+        return rng.integers(60, 256, size=3).astype(np.float32)
+    return color.look_up(clip.wheel(), rng.random()) * 255.0
 
 
-def run(filename, minutes, seconds, width, height, fps, dup, radius, speed):
-    if width > 3840 or height > 2160:
-        raise ValueError("Max resolution is 3840x2160.")
-    total_seconds = minutes * 60 + seconds
-    if total_seconds <= 0:
-        raise ValueError("Length must be greater than zero.")
-    target_frames = int(math.ceil(total_seconds * fps))
-    if "." not in filename:
-        filename += ".mp4"
-    if not filename.startswith("media/"):
-        filename = f"media/{filename}"
-
-    cmd = [
-        "ffmpeg",
-        "-y",
-        "-f",
-        "rawvideo",
-        "-pix_fmt",
-        "rgb24",
-        "-s",
-        f"{width}x{height}",
-        "-r",
-        str(fps),
-        "-i",
-        "-",
-        "-c:v",
-        "libx264",
-        "-pix_fmt",
-        "yuv420p",
-        "-crf",
-        "18",
-        filename,
-    ]
-    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE)
-    rng = np.random.default_rng()
-
-    x = rng.uniform(radius, width - radius)
-    y = rng.uniform(radius, height - radius)
+def frames(clip: Clip, radius: int = 40, speed: float = 450.0):
+    if radius < 1:
+        raise ValueError("The radius must be at least 1.")
+    room = clip.width - 2 * radius, clip.height - 2 * radius
+    if min(room) < 1:
+        raise ValueError(f"A ball of radius {radius} does not fit in {clip.width}x{clip.height}.")
+    rng = clip.rng()
+    start = rng.random(size=2) * 2.0
     angle = rng.uniform(0, 2 * math.pi)
-    vx = math.cos(angle) * speed
-    vy = math.sin(angle) * speed
-    color = random_color(rng)
+    # Between two walls a ball repeats itself after going there and back. Counting
+    # in those trips needs no step by step physics, and a loop is a whole number.
+    trips = [clip.cycles(v * speed / (2 * side)) * 2.0 for v, side in zip((math.cos(angle), math.sin(angle)), room)]
+    colors = {}
 
-    diam = 2 * radius + 1
-    yy, xx = np.ogrid[-radius : radius + 1, -radius : radius + 1]
-    mask = xx * xx + yy * yy <= radius * radius
-    rel_rows, rel_cols = np.where(mask)
-    rel_rows -= radius
-    rel_cols -= radius
-
-    try:
-        frames_written = 0
-        while frames_written < target_frames:
-            x += vx / fps
-            y += vy / fps
-            bounced = False
-            if x < radius:
-                x = radius
-                vx = abs(vx)
-                bounced = True
-            elif x > width - radius:
-                x = width - radius
-                vx = -abs(vx)
-                bounced = True
-            if y < radius:
-                y = radius
-                vy = abs(vy)
-                bounced = True
-            elif y > height - radius:
-                y = height - radius
-                vy = -abs(vy)
-                bounced = True
-            if bounced:
-                color = random_color(rng)
-
-            frame = np.zeros((height, width, 3), dtype=np.uint8)
-            cx, cy = int(round(x)), int(round(y))
-            rows = cy + rel_rows
-            cols = cx + rel_cols
-            valid = (rows >= 0) & (rows < height) & (cols >= 0) & (cols < width)
-            frame[rows[valid], cols[valid]] = color
-
-            repeat = min(dup, target_frames - frames_written)
-            for _ in range(repeat):
-                proc.stdin.write(frame.tobytes())
-            frames_written += repeat
-    finally:
-        if proc.stdin:
-            proc.stdin.close()
-        proc.wait()
-    if proc.returncode != 0:
-        raise RuntimeError(f"ffmpeg exited with status {proc.returncode}")
+    for p in clip.positions():
+        where = [s + n * p for s, n in zip(start, trips)]
+        x, y = (radius + side * (1.0 - abs(w % 2.0 - 1.0)) for w, side in zip(where, room))
+        walls = tuple(math.floor(w) - math.floor(s) for w, s in zip(where, start))
+        if clip.loop:  # the last stretch before the start has the starting color
+            walls = tuple(w % max(1, round(abs(n))) for w, n in zip(walls, trips))
+        if walls not in colors:
+            # Its own seed per bounce, so skipped frames don't change the colors.
+            colors[walls] = random_color(np.random.default_rng([clip.seed, *(w % 2**32 for w in walls)]), clip)
+        frame = np.zeros((clip.height, clip.width, 3), dtype=np.uint8)
+        draw_ball(frame, x, y, radius, colors[walls])
+        yield frame
 
 
-def cli():
-    try:
-        filename = input("Output filename [bouncing_ball.mp4]: ").strip() or "bouncing_ball.mp4"
-        minutes = ask_float("Length minutes [0]: ", 0.0, 0.0)
-        seconds = ask_float("Length seconds [10]: ", 10.0, 0.0)
-        width = ask_int("Width [1920]: ", 1920, 1)
-        height = ask_int("Height [1080]: ", 1080, 1)
-        fps = ask_int("FPS [30]: ", 30, 1)
-        dup = ask_int("Frame duplicate factor [1]: ", 1, 1)
-        radius = ask_int("Ball radius px [40]: ", 40, 2)
-        speed = ask_float("Speed px/sec [450]: ", 450.0, 1.0)
-        run(filename, minutes, seconds, width, height, fps, dup, radius, speed)
-        print("Done.")
-    except Exception as exc:
-        print(f"Error: {exc}", file=sys.stderr)
-        sys.exit(1)
+def draw_ball(frame, x, y, radius, rgb):
+    r0, r1 = max(0, int(y - radius) - 1), min(frame.shape[0], int(y + radius) + 3)
+    c0, c1 = max(0, int(x - radius) - 1), min(frame.shape[1], int(x + radius) + 3)
+    dy = np.arange(r0, r1, dtype=np.float32)[:, None] + 0.5 - y
+    dx = np.arange(c0, c1, dtype=np.float32)[None, :] + 0.5 - x
+    cover = np.clip(radius + 0.5 - np.sqrt(dx * dx + dy * dy), 0.0, 1.0)
+    frame[r0:r1, c0:c1] = (cover[..., None] * rgb).astype(np.uint8)
+
+
+def run(filename, minutes, seconds, width, height, fps, dup, radius, speed, **extra):
+    return run_script("bouncing-ball", frames, filename, minutes, seconds, width, height, fps, dup,
+                      radius=radius, speed=speed, **extra)
+
+
+def questions():
+    return window.common_questions("bouncing_ball") + [
+        ask_int("Ball radius px [40]: ", 40, 2),
+        ask_float("Speed px/sec [450]: ", 450.0, 1.0),
+    ]
 
 
 def ui():
-    root = tk.Tk()
-    root.title("Bouncing Ball")
-
-    filename = tk.StringVar(value="media/bouncing_ball.mp4")
-    minutes = tk.StringVar(value="0")
-    seconds = tk.StringVar(value="10")
-    width = tk.StringVar(value="1920")
-    height = tk.StringVar(value="1080")
-    fps = tk.StringVar(value="30")
-    dup = tk.StringVar(value="1")
-    radius = tk.StringVar(value="40")
-    speed = tk.StringVar(value="450")
-    status = tk.StringVar(value="Idle")
-
-    def go():
-        try:
-            run(
-                filename.get(),
-                float(minutes.get() or 0),
-                float(seconds.get() or 0),
-                int(width.get()),
-                int(height.get()),
-                int(fps.get()),
-                int(dup.get()),
-                int(radius.get()),
-                float(speed.get()),
-            )
-            status.set("Done.")
-            messagebox.showinfo("Bouncing Ball", "Finished")
-        except Exception as exc:
-            status.set(f"Error: {exc}")
-            messagebox.showerror("Bouncing Ball", str(exc))
-
-    frm = ttk.Frame(root, padding=12)
-    frm.grid(row=0, column=0, sticky="nsew")
-    root.columnconfigure(0, weight=1)
-    root.rowconfigure(0, weight=1)
-
-    def row(label, var, r, w=12):
-        ttk.Label(frm, text=label).grid(row=r, column=0, sticky="w")
-        ttk.Entry(frm, textvariable=var, width=w).grid(row=r, column=1, sticky="w")
-
-    row("Output filename", filename, 0, 24)
-    row("Minutes", minutes, 1)
-    row("Seconds", seconds, 2)
-    row("Width", width, 3)
-    row("Height", height, 4)
-    row("FPS", fps, 5)
-    row("Dup factor", dup, 6)
-    row("Radius", radius, 7)
-    row("Speed px/s", speed, 8, 14)
-
-    ttk.Button(frm, text="Generate", command=go).grid(row=9, column=0, columnspan=2, pady=8)
-    ttk.Label(frm, textvariable=status).grid(row=10, column=0, columnspan=2, sticky="w")
-    frm.columnconfigure(1, weight=1)
-    root.mainloop()
+    fields = window.common_fields("bouncing_ball") + [("Radius", 40, int), ("Speed px/s", 450, float)]
+    return window.generator_window("Bouncing Ball", fields, run)
 
 
 if __name__ == "__main__":
-    if "--cli" in sys.argv:
-        cli()
-    else:
-        ui()
+    window.main(run, questions, ui)

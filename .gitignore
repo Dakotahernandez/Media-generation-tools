@@ -10,3 +10,6 @@ media/*.mkv
 media/*.png
 media/*.jpg
 media/*.webm
+__pycache__/
+.pytest_cache/
+*.part.*
