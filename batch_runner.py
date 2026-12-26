@@ -15,7 +15,7 @@ import tempfile
 import threading
 import time
 
-from medialib.ffmpeg import EVEN_CROP, FFmpegError, audio_args, first_errors, make_parent, overlay_filters, probe
+from medialib.ffmpeg import EVEN_CROP, audio_args, first_errors, make_parent, overlay_filters, probe
 from medialib.window import filedialog, messagebox, new_window, tk, ttk
 
 
@@ -44,7 +44,7 @@ class JobRunner(threading.Thread):
             start = time.time()
             try:
                 error = self.process(path, out_path, filt)
-            except (FFmpegError, OSError) as exc:  # an unreadable file must not stop the rest
+            except Exception as exc:  # noqa: BLE001  one bad file must not stop the rest
                 error = str(exc)
             self.q.put(("done", path, error, time.time() - start))
         self.q.put(("all_done",))
